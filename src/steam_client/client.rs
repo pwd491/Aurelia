@@ -66,6 +66,8 @@ impl SteamClient {
             confirmation_hook: None,
             restore_error: None,
             steam_files: Default::default(),
+            game_connect_tokens: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            legacy_auth: Arc::new(Default::default()),
         })
     }
 
@@ -85,6 +87,8 @@ impl SteamClient {
             confirmation_hook: None,
             restore_error: None,
             steam_files: Default::default(),
+            game_connect_tokens: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            legacy_auth: Arc::new(Default::default()),
         }
     }
 
@@ -199,6 +203,10 @@ impl SteamClient {
                 .await
                 .context("failed requesting encrypted app ticket")?;
         extract_encrypted_ticket(&response, appid)
+    }
+
+    pub(crate) async fn take_game_connect_token(&self) -> Option<Vec<u8>> {
+        self.game_connect_tokens.lock().await.pop_front()
     }
 
     pub async fn get_account_data(&self) -> AccountData {
@@ -377,8 +385,13 @@ impl SteamClient {
         self.state = LoginState::AwaitingAccessTokenLogon;
 
         let server_list = self.resolve_server_list().await?;
-        let connection =
-            access_with_retry(&server_list, &account_name, refresh_token.expose()).await?;
+        let connection = access_with_retry(
+            &server_list,
+            &account_name,
+            refresh_token.expose(),
+            self.game_connect_tokens.clone(),
+        )
+        .await?;
 
         self.connection = Some(connection);
         let mut session = self
@@ -433,20 +446,29 @@ impl SteamClient {
             password: &str,
             handler: H,
             hook: Option<ConfirmationHook>,
+            token_queue: Arc<tokio::sync::Mutex<VecDeque<Vec<u8>>>>,
         ) -> std::result::Result<Connection, ConnectionError> {
-            Connection::login_with_logon_id(
-                server_list,
-                account_name,
-                password,
-                FileGuardDataStore::new(guard_path.to_path_buf()),
-                ReportingHandler {
-                    inner: handler,
-                    hook,
-                },
-                &ClientInfo::default(),
-                super::logon_id(),
-            )
-            .await
+            let unauthenticated = UnAuthenticatedConnection::connect(server_list).await?;
+
+            // Subscribe before logon: Steam may send tokens during authentication.
+            let game_tokens = unauthenticated.on::<CMsgClientGameConnectTokens>();
+
+            let connection = unauthenticated
+                .login_with_logon_id(
+                    account_name,
+                    password,
+                    FileGuardDataStore::new(guard_path.to_path_buf()),
+                    ReportingHandler {
+                        inner: handler,
+                        hook,
+                    },
+                    &ClientInfo::default(),
+                    super::logon_id(),
+                )
+                .await?;
+
+            super::connection::watch_game_connect_tokens(game_tokens, token_queue);
+            Ok(connection)
         }
 
         let login_result = if let Some(code) = guard_code.filter(|v| !v.trim().is_empty()) {
@@ -469,6 +491,7 @@ impl SteamClient {
                 password.expose(),
                 handler,
                 hook,
+                self.game_connect_tokens.clone(),
             )
             .await
         } else if let Some(read_code) = interactive_pin {
@@ -487,6 +510,7 @@ impl SteamClient {
                 password.expose(),
                 handler,
                 hook,
+                self.game_connect_tokens.clone(),
             );
             feed_code_while(login, read_code, writer).await
         } else {
@@ -497,6 +521,7 @@ impl SteamClient {
                 password.expose(),
                 DeviceConfirmationHandler,
                 hook,
+                self.game_connect_tokens.clone(),
             )
             .await
         };
@@ -671,8 +696,13 @@ impl SteamClient {
                     tracing::info!(account = %account_name, "QR login approved");
 
                     // Exchange the issued refresh token for a live connection.
-                    let connection =
-                        access_with_retry(&server_list, &account_name, refresh_token).await?;
+                    let connection = access_with_retry(
+                        &server_list,
+                        &account_name,
+                        refresh_token,
+                        self.game_connect_tokens.clone(),
+                    )
+                    .await?;
                     let steam_id = Some(u64::from(connection.steam_id()));
                     self.connection = Some(connection);
 

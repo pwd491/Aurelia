@@ -16,6 +16,7 @@ pub mod client;
 mod proto;
 mod server;
 mod transport;
+mod xash;
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -487,8 +488,8 @@ pub async fn shared_restored_client() -> SteamClient {
     let state = init_state();
     state.ensure_session().await;
     let slot = state.slot.read().await;
-    match slot.client.as_ref().and_then(|c| c.connection().cloned()) {
-        Some(connection) => SteamClient::from_shared(connection),
+    match slot.client.as_ref() {
+        Some(client) => client.clone(),
         None => SteamClient::new().expect("SteamClient::new is infallible"),
     }
 }

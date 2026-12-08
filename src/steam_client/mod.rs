@@ -14,7 +14,7 @@ use crate::library::depot_browser::ManifestFileEntry;
 use crate::web::cm_list::get_cm_endpoints;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,10 +27,11 @@ use steam_vent::auth::{
     DeviceConfirmationHandler, FileGuardDataStore, RefreshToken,
     UserProvidedAuthConfirmationHandler,
 };
-use steam_vent::connection::Connection;
+use steam_vent::connection::{Connection, ReadonlyConnection, UnAuthenticatedConnection};
 use steam_vent::{ConnectionError, ConnectionTrait, LoginError, ServerList};
 use steam_vent_proto::steammessages_clientserver::{
-    CMsgClientGetAppOwnershipTicket, CMsgClientRequestEncryptedAppTicket,
+    CMsgClientGameConnectTokens, CMsgClientGetAppOwnershipTicket,
+    CMsgClientRequestEncryptedAppTicket,
 };
 use steam_vent_proto::steammessages_clientserver_2::{
     CMsgClientGetDepotDecryptionKey, CMsgClientGetDepotDecryptionKeyResponse,
@@ -70,6 +71,7 @@ mod achievements;
 pub mod connection;
 mod dlc;
 mod download;
+mod legacy_auth;
 pub mod licence_list;
 pub mod pics;
 mod registry;
@@ -103,6 +105,10 @@ pub struct SteamClient {
     restore_error: Option<Arc<anyhow::Error>>,
     /// Whether this client may stop Steam for its changes, and whether it did.
     steam_files: steam_files::SteamFileAccess,
+    /// Game Connect Tokens sent by Steam after logon; one-time, consumed by legacy game auth.
+    game_connect_tokens: Arc<tokio::sync::Mutex<VecDeque<Vec<u8>>>>,
+    /// Legacy game-connection state and engine-session presence (see `legacy_auth`).
+    legacy_auth: Arc<legacy_auth::LegacyAuthState>,
 }
 
 // SteamClient methods are implemented across these submodules.

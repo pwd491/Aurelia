@@ -261,6 +261,7 @@ pub async fn run_server() -> Result<()> {
         state.ensure_session().await;
         auto_resume_installs().await;
     });
+    super::xash::spawn_if_enabled();
     tokio::spawn(async move { state.liveness_loop().await });
 
     // Self-restart on binary upgrade so the daemon never serves stale code.

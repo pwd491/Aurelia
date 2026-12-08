@@ -2,6 +2,12 @@
 
 use super::*;
 
+use std::collections::VecDeque;
+use std::sync::Arc;
+use steam_vent::connection::ReadonlyConnection;
+use steam_vent_proto::steammessages_clientserver::CMsgClientGameConnectTokens;
+use tokio_stream::{Stream, StreamExt};
+
 /// How long to wait for a single Steam CM connection/refresh-token logon before
 /// giving up on that server. The initial WebSocket handshake has no timeout of
 /// its own, so an unresponsive CM would otherwise block the command forever.
@@ -64,6 +70,7 @@ pub(super) async fn access_with_retry(
     server_list: &ServerList,
     account: &str,
     refresh_token: &str,
+    token_queue: Arc<tokio::sync::Mutex<VecDeque<Vec<u8>>>>,
 ) -> Result<Connection> {
     let _ = account; // 0.6 reads it from the token
     let token = RefreshToken::new(refresh_token.to_string())
@@ -81,6 +88,8 @@ pub(super) async fn access_with_retry(
         let logon = async {
             let unauthenticated =
                 steam_vent::connection::UnAuthenticatedConnection::connect(server_list).await?;
+            let game_tokens = unauthenticated.on::<CMsgClientGameConnectTokens>();
+            super::connection::watch_game_connect_tokens(game_tokens, token_queue.clone());
             let licences = super::licence_list::subscribe(&unauthenticated);
             let connection = unauthenticated
                 .login_with_refresh_token_and_logon_id(&token, logon_id)
@@ -153,4 +162,39 @@ pub(super) fn map_confirmation(method: &ConfirmationMethod) -> ConfirmationPromp
         requirement,
         details,
     }
+}
+
+pub(super) fn watch_game_connect_tokens<S, E>(
+    mut stream: S,
+    token_queue: Arc<tokio::sync::Mutex<VecDeque<Vec<u8>>>>,
+) where
+    S: Stream<Item = std::result::Result<CMsgClientGameConnectTokens, E>> + Send + Unpin + 'static,
+    E: std::fmt::Debug + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(result) = stream.next().await {
+            match result {
+                Ok(message) => {
+                    let max_tokens = message.max_tokens_to_keep.unwrap_or(10) as usize;
+                    let mut queue = token_queue.lock().await;
+
+                    queue.extend(message.tokens);
+
+                    while queue.len() > max_tokens {
+                        queue.pop_front();
+                    }
+
+                    tracing::debug!(
+                        queued = queue.len(),
+                        max_tokens,
+                        "Updated Steam Game Connect Tokens queue"
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(?error, "Game Connect Tokens stream ended");
+                    break;
+                }
+            }
+        }
+    });
 }
